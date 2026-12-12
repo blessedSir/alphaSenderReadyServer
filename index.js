@@ -446,6 +446,20 @@ async function fetchOperatorProfiles(userId, alphaToken) {
   return Array.isArray(profiles) ? profiles : [];
 }
 
+// Список анкет оператора — нужен попапу для выбора анкеты на вкладке
+// "Инвайты" (у каждой анкеты свои собственные инвайты рассылки).
+app.post("/operator/profiles", authenticate, async (req, res) => {
+  const { alphaToken } = req.body || {};
+  if (!alphaToken) return res.status(400).json({ error: "alphaToken обязателен" });
+
+  try {
+    const profiles = await fetchOperatorProfiles(req.user.id, alphaToken);
+    res.json({ profiles });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
 async function setProfilesOnlineByIds(userId, alphaToken, externalIds, online) {
   await smartFetch(
     "/api/operator/setProfilesOnlineByIds",
@@ -683,6 +697,35 @@ app.get("/ready", authenticate, (req, res) => {
   res.json({
     ...getReadyStatus(req.user.id),
     activation: activationProgress.get(req.user.id) || null,
+  });
+});
+
+// ─── Инвайты рассылки (добавление НОВЫХ шаблонов Chat/Letter) ──────────────────
+//
+// Отдельно от активации существующих шаблонов выше (которая читает уже
+// заведённые инвайты через /api/sender/inviteList и дожимает их через
+// /api/sender/create) — здесь оператор заводит СОВСЕМ НОВЫЕ инвайты текстом,
+// по одному на строку, для конкретной анкеты, отдельно в Chat и в Letters.
+//
+// TODO: конкретный alpha.date API-вызов для создания нового инвайта (не
+// активации существующего) пока не известен — нужен снимок запроса из
+// devtools (аналогично тому, как раньше ловили /api/sender/create для
+// активации). Как только появится — реализовать здесь цикл по `texts`,
+// вызывающий нужный endpoint через smartFetch для каждого текста, и вернуть
+// { ok: true, added: <count> }. Пока — осознанная заглушка (501), чтобы
+// фронт (выбор анкеты, два окна Chat/Letters, разбивка по строкам) был
+// полностью готов и ждал только эту функцию.
+app.post("/invites/add", authenticate, async (req, res) => {
+  const { profileId, channel, alphaToken, texts } = req.body || {};
+  if (!profileId) return res.status(400).json({ error: "Укажите анкету (profileId)" });
+  if (!["chat", "letter"].includes(channel))
+    return res.status(400).json({ error: "channel должен быть 'chat' или 'letter'" });
+  if (!alphaToken) return res.status(400).json({ error: "alphaToken обязателен" });
+  if (!Array.isArray(texts) || !texts.length)
+    return res.status(400).json({ error: "Укажите хотя бы один текст инвайта" });
+
+  res.status(501).json({
+    error: "Добавление новых инвайтов пока не подключено к alpha.date — ждём данные API от заказчика.",
   });
 });
 
