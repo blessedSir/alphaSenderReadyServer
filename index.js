@@ -706,16 +706,102 @@ app.get("/ready", authenticate, (req, res) => {
 // заведённые инвайты через /api/sender/inviteList и дожимает их через
 // /api/sender/create) — здесь оператор заводит СОВСЕМ НОВЫЕ инвайты текстом,
 // по одному на строку, для конкретной анкеты, отдельно в Chat и в Letters.
+// Эндпоинт создания — /api/sender/addInvite, обычный JSON (не multipart, как
+// у create), и sender_type здесь в НИЖНЕМ регистре ("chat"/"letter") — в
+// отличие от /api/sender/create, где нужна капитализированная констант канала.
 //
-// TODO: конкретный alpha.date API-вызов для создания нового инвайта (не
-// активации существующего) пока не известен — нужен снимок запроса из
-// devtools (аналогично тому, как раньше ловили /api/sender/create для
-// активации). Как только появится — реализовать здесь цикл по `texts`,
-// вызывающий нужный endpoint через smartFetch для каждого текста, и вернуть
-// { ok: true, added: <count> }. Пока — осознанная заглушка (501), чтобы
-// фронт (выбор анкеты, два окна Chat/Letters, разбивка по строкам) был
-// полностью готов и ждал только эту функцию.
-app.post("/invites/add", authenticate, async (req, res) => {
+// У Chat и Letter РАЗНАЯ форма поля message_content:
+//   - chat:   обычная строка — message_content: "текст"
+//   - letter: вложенный объект с тем же именем внутри —
+//             message_content: { attachments: [], message_content: "текст" }
+//             (письма поддерживают вложения; так шлёт сам сайт, даже когда
+//             вложений нет — attachments всегда пустой массив).
+function buildAddInviteContent(channel, text) {
+  return channel === "letter" ? { attachments: [], message_content: text } : text;
+}
+
+async function addSingleInvite(userId, alphaToken, { externalId, womanId, text, channel }) {
+  await smartFetch(
+    "/api/sender/addInvite",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        external_id: externalId,
+        woman_id: womanId,
+        message_content: buildAddInviteContent(channel, text),
+        message_type: "SENT_TEXT",
+        sender_type: channel, // "chat" | "letter"
+      }),
+      timeoutMs: 20_000,
+      tunnelWaitMs: 8_000,
+      referer: "https://alpha.date/sender",
+    },
+    alphaToken,
+    userId,
+  );
+}
+
+// `${userId}:${channel}` -> { status: "running"|"done"|"error", profileId,
+// total, added, errors, error, startedAt, finishedAt }. Так же, как
+// activationProgress у "Ready to work" — POST ниже отвечает мгновенно и
+// работает в фоне, а не держит HTTP-соединение открытым весь цикл добавления
+// (popup Chrome-расширения уничтожается при потере фокуса вместе со всеми
+// незавершёнными fetch, так что долгий ответ почти гарантированно потерялся
+// бы, стоит оператору закрыть попап на середине). Ключ — пара userId+channel
+// (не просто userId), потому что Chat и Letters — два независимых окна с
+// двумя независимыми кнопками, которые можно запустить одно за другим не
+// дожидаясь друг друга.
+const invitesProgress = new Map();
+
+function invitesProgressKey(userId, channel) {
+  return `${userId}:${channel}`;
+}
+
+async function runAddInvites(userId, channel, profileId, alphaToken, texts) {
+  const entry = invitesProgress.get(invitesProgressKey(userId, channel));
+
+  try {
+    // addInvite просит woman_id — внутренний id анкеты, которого нет в
+    // ответе /operator/profiles под видом external_id, поэтому ищем профиль
+    // по external_id среди анкет оператора и берём его собственный id.
+    const profiles = await fetchOperatorProfiles(userId, alphaToken);
+    const profile = profiles.find((p) => String(p.external_id) === String(profileId));
+    if (!profile) throw new Error("Анкета не найдена среди анкет оператора.");
+    if (!profile.id) throw new Error("У анкеты нет внутреннего id в ответе alpha.date (woman_id).");
+
+    const errors = [];
+    for (const text of texts) {
+      try {
+        await addSingleInvite(userId, alphaToken, {
+          externalId: Number(profileId) || profileId,
+          womanId: profile.id,
+          text,
+          channel,
+        });
+        entry.added++;
+      } catch (err) {
+        errors.push(err.message);
+      }
+      // Анти-бот пауза — та же логика, что при активации Sender-сообщений.
+      await sleep(350 + Math.random() * 250);
+    }
+
+    entry.status = "done";
+    entry.finishedAt = new Date().toISOString();
+    entry.errors = errors.slice(0, 3);
+    tunnelLog(
+      ANSI.cyan,
+      `Invites[${channel}]: ${usernameOf(userId)} — анкета ${profileId}: добавлено ${entry.added}/${entry.total}`,
+    );
+  } catch (err) {
+    entry.status = "error";
+    entry.finishedAt = new Date().toISOString();
+    entry.error = err.message;
+    tunnelLog(ANSI.red, `Invites[${channel}]: ошибка у ${usernameOf(userId)}: ${err.message}`);
+  }
+}
+
+app.post("/invites/add", authenticate, (req, res) => {
   const { profileId, channel, alphaToken, texts } = req.body || {};
   if (!profileId) return res.status(400).json({ error: "Укажите анкету (profileId)" });
   if (!["chat", "letter"].includes(channel))
@@ -724,9 +810,28 @@ app.post("/invites/add", authenticate, async (req, res) => {
   if (!Array.isArray(texts) || !texts.length)
     return res.status(400).json({ error: "Укажите хотя бы один текст инвайта" });
 
-  res.status(501).json({
-    error: "Добавление новых инвайтов пока не подключено к alpha.date — ждём данные API от заказчика.",
+  invitesProgress.set(invitesProgressKey(req.user.id, channel), {
+    status: "running",
+    profileId,
+    total: texts.length,
+    added: 0,
+    errors: [],
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
   });
+
+  runAddInvites(req.user.id, channel, profileId, alphaToken, texts);
+
+  res.json({ ok: true });
+});
+
+app.get("/invites/add/status", authenticate, (req, res) => {
+  const channel = req.query.channel;
+  if (!["chat", "letter"].includes(channel)) {
+    return res.status(400).json({ error: "Укажите channel ('chat' или 'letter')" });
+  }
+  res.json({ activity: invitesProgress.get(invitesProgressKey(req.user.id, channel)) || null });
 });
 
 // ─── Sender watch (раз в 5 минут) ──────────────────────────────────────────────
