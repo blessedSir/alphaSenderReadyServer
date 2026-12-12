@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: alphasender-ready
+    runtime: node
+    rootDir: .
+    buildCommand: npm install
+    startCommand: node index.js
+    plan: starter
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: alphasender-ready-data
+      mountPath: /var/data
+      sizeGB: 1
